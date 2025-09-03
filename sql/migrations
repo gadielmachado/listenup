@@ -1,0 +1,567 @@
+-- =================================================================
+-- CONFIGURAÇÃO COMPLETA DO BANCO DE DADOS - LISTENUP
+-- Execute este script integralmente no Supabase SQL Editor
+-- =================================================================
+
+-- LIMPAR DADOS EXISTENTES SE NECESSÁRIO (descomente para reset completo)
+-- DROP TABLE IF EXISTS lesson_attempts CASCADE;
+-- DROP TABLE IF EXISTS user_progress CASCADE;
+-- DROP TABLE IF EXISTS lesson_daily_check CASCADE;
+-- DROP TABLE IF EXISTS daily_progress CASCADE;
+-- DROP TABLE IF EXISTS lesson_statistics CASCADE;
+-- DROP TABLE IF EXISTS user_xp CASCADE;
+-- DROP TABLE IF EXISTS study_streak CASCADE;
+-- DROP FUNCTION IF EXISTS record_lesson_completion_with_daily_progress CASCADE;
+
+-- =================================================================
+-- 1. TABELAS PRINCIPAIS PARA MULTI-DISPOSITIVO
+-- =================================================================
+
+-- Tabela consolidada de estatísticas do usuário (TENANT-based)
+CREATE TABLE IF NOT EXISTS user_statistics (
+    id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+    user_id UUID REFERENCES auth.users(id) ON DELETE CASCADE,
+    licoes_concluidas INTEGER DEFAULT 0,
+    tempo_total_seconds INTEGER DEFAULT 0,
+    sequencia_atual INTEGER DEFAULT 0,
+    maior_sequencia INTEGER DEFAULT 0,
+    xp_pontos INTEGER DEFAULT 0,
+    nivel_atual INTEGER DEFAULT 1,
+    total_sessions INTEGER DEFAULT 0,
+    average_accuracy REAL DEFAULT 0.0,
+    last_lesson_date DATE,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    UNIQUE(user_id)
+);
+
+-- Tabela para registrar cada lição concluída (dados detalhados)
+CREATE TABLE IF NOT EXISTS lesson_attempts (
+    id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+    user_id UUID REFERENCES auth.users(id) ON DELETE CASCADE,
+    lesson_id INTEGER NOT NULL,
+    lesson_title TEXT,
+    palavras_aprendidas INTEGER DEFAULT 50,
+    tempo_gasto_seconds INTEGER DEFAULT 0,
+    acertos INTEGER DEFAULT 0,
+    total_questions INTEGER DEFAULT 0,
+    accuracy_percentage REAL DEFAULT 100.0,
+    xp_earned INTEGER DEFAULT 100,
+    completed_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    date_completed DATE DEFAULT CURRENT_DATE,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
+-- Tabela para controle de streak diário (sistema estilo Duolingo)
+CREATE TABLE IF NOT EXISTS lesson_daily_check (
+    id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+    user_id UUID REFERENCES auth.users(id) ON DELETE CASCADE,
+    data_conclusao DATE DEFAULT CURRENT_DATE,
+    lessons_completed_today INTEGER DEFAULT 1,
+    total_time_today INTEGER DEFAULT 0,
+    total_xp_today INTEGER DEFAULT 0,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    UNIQUE(user_id, data_conclusao)
+);
+
+-- Tabela de progresso diário (para gráfico semanal) - CORRIGIDA PARA OFENSIVA
+CREATE TABLE IF NOT EXISTS daily_progress (
+    id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+    user_id UUID REFERENCES auth.users(id) ON DELETE CASCADE,
+    date DATE NOT NULL DEFAULT CURRENT_DATE,
+    daily_goal_points INTEGER DEFAULT 50, -- REDUZIDO: Meta mais baixa para facilitar streak
+    points_earned INTEGER DEFAULT 0,
+    lessons_completed INTEGER DEFAULT 0,
+    study_time_seconds INTEGER DEFAULT 0,
+    completion_percentage REAL GENERATED ALWAYS AS (
+        CASE 
+            WHEN daily_goal_points > 0 THEN (points_earned::REAL / daily_goal_points::REAL * 100)
+            ELSE 0
+        END
+    ) STORED,
+    is_goal_achieved BOOLEAN GENERATED ALWAYS AS (points_earned >= daily_goal_points) STORED,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    UNIQUE(user_id, date)
+);
+
+-- Tabela de progresso geral por usuário (para controle de tracks individuais)
+CREATE TABLE IF NOT EXISTS user_progress (
+    id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+    user_id UUID REFERENCES auth.users(id) ON DELETE CASCADE,
+    lesson_id INTEGER NOT NULL,
+    track_id INTEGER,
+    completion_percentage INTEGER DEFAULT 0,
+    is_completed BOOLEAN DEFAULT FALSE,
+    accuracy_percentage REAL DEFAULT 0.0,
+    time_spent_seconds INTEGER DEFAULT 0,
+    attempts INTEGER DEFAULT 0,
+    last_attempt_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    UNIQUE(user_id, lesson_id, track_id)
+);
+
+-- =================================================================
+-- 2. ÍNDICES PARA PERFORMANCE
+-- =================================================================
+
+CREATE INDEX IF NOT EXISTS idx_user_statistics_user_id ON user_statistics(user_id);
+CREATE INDEX IF NOT EXISTS idx_lesson_attempts_user_id ON lesson_attempts(user_id);
+CREATE INDEX IF NOT EXISTS idx_lesson_attempts_date ON lesson_attempts(date_completed);
+CREATE INDEX IF NOT EXISTS idx_lesson_daily_check_user_date ON lesson_daily_check(user_id, data_conclusao);
+CREATE INDEX IF NOT EXISTS idx_daily_progress_user_date ON daily_progress(user_id, date);
+CREATE INDEX IF NOT EXISTS idx_user_progress_user_id ON user_progress(user_id);
+CREATE INDEX IF NOT EXISTS idx_user_progress_lesson_id ON user_progress(lesson_id);
+
+-- =================================================================
+-- 3. TRIGGERS PARA ATUALIZAÇÃO AUTOMÁTICA
+-- =================================================================
+
+-- Função para atualizar campos updated_at
+CREATE OR REPLACE FUNCTION update_updated_at_column()
+RETURNS TRIGGER AS $$
+BEGIN
+    NEW.updated_at = NOW();
+    RETURN NEW;
+END;
+$$ language 'plpgsql';
+
+-- Aplicar triggers
+DROP TRIGGER IF EXISTS update_user_statistics_updated_at ON user_statistics;
+CREATE TRIGGER update_user_statistics_updated_at BEFORE UPDATE ON user_statistics
+    FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
+
+DROP TRIGGER IF EXISTS update_lesson_daily_check_updated_at ON lesson_daily_check;
+CREATE TRIGGER update_lesson_daily_check_updated_at BEFORE UPDATE ON lesson_daily_check
+    FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
+
+DROP TRIGGER IF EXISTS update_daily_progress_updated_at ON daily_progress;
+CREATE TRIGGER update_daily_progress_updated_at BEFORE UPDATE ON daily_progress
+    FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
+
+DROP TRIGGER IF EXISTS update_user_progress_updated_at ON user_progress;
+CREATE TRIGGER update_user_progress_updated_at BEFORE UPDATE ON user_progress
+    FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
+
+-- =================================================================
+-- 4. FUNÇÃO PRINCIPAL PARA REGISTRAR CONCLUSÃO DE LIÇÃO
+-- =================================================================
+
+CREATE OR REPLACE FUNCTION record_lesson_completion_with_daily_progress(
+    p_lesson_id INTEGER,
+    p_lesson_title TEXT DEFAULT '',
+    p_total_time_seconds INTEGER DEFAULT 0,
+    p_accuracy_percentage REAL DEFAULT 100.0,
+    p_correct_answers INTEGER DEFAULT 0,
+    p_total_questions INTEGER DEFAULT 0,
+    p_words_learned INTEGER DEFAULT 50
+)
+RETURNS JSON
+LANGUAGE plpgsql
+SECURITY DEFINER
+AS $$
+DECLARE
+    v_user_id UUID;
+    v_xp_earned INTEGER; -- XP calculado baseado na performance
+    v_current_streak INTEGER := 0;
+    v_is_new_day BOOLEAN := FALSE;
+    v_today DATE := CURRENT_DATE;
+    v_yesterday DATE := CURRENT_DATE - INTERVAL '1 day';
+    v_consecutive_days INTEGER := 0;
+    result JSON;
+BEGIN
+    -- Verificar autenticação
+    v_user_id := auth.uid();
+    IF v_user_id IS NULL THEN
+        RAISE EXCEPTION 'Usuário não autenticado';
+    END IF;
+
+    -- Calcular XP baseado na performance (incluindo correções)
+    IF p_accuracy_percentage >= 100 THEN
+        v_xp_earned := 100; -- XP máximo para 100% (incluindo quem corrigiu erros)
+    ELSIF p_accuracy_percentage >= 80 THEN
+        v_xp_earned := 75;  -- XP bom para 80%+
+    ELSIF p_accuracy_percentage >= 60 THEN
+        v_xp_earned := 50;  -- XP médio para 60%+
+    ELSIF p_accuracy_percentage >= 40 THEN
+        v_xp_earned := 25;  -- XP baixo para 40%+
+    ELSE
+        v_xp_earned := 10;  -- XP mínimo para menos de 40%
+    END IF;
+
+    -- 1. REGISTRAR TENTATIVA DA LIÇÃO
+    INSERT INTO lesson_attempts (
+        user_id, lesson_id, lesson_title, palavras_aprendidas,
+        tempo_gasto_seconds, acertos, total_questions, accuracy_percentage,
+        xp_earned, completed_at, date_completed
+    ) VALUES (
+        v_user_id, p_lesson_id, p_lesson_title, p_words_learned,
+        p_total_time_seconds, p_correct_answers, p_total_questions, p_accuracy_percentage,
+        v_xp_earned, NOW(), v_today
+    );
+
+    -- 2. ATUALIZAR PROGRESSO DIÁRIO (CORRIGIDO PARA OFENSIVA SEMANAL)
+    INSERT INTO daily_progress (user_id, date, points_earned, lessons_completed, study_time_seconds)
+    VALUES (v_user_id, v_today, v_xp_earned, 1, p_total_time_seconds)
+    ON CONFLICT (user_id, date)
+    DO UPDATE SET
+        points_earned = daily_progress.points_earned + v_xp_earned,
+        lessons_completed = daily_progress.lessons_completed + 1,
+        study_time_seconds = daily_progress.study_time_seconds + p_total_time_seconds,
+        updated_at = NOW();
+    
+    -- Log para debug da ofensiva semanal
+    RAISE NOTICE 'Progresso diário atualizado: user=%, date=%, lessons=%, xp=%', 
+        v_user_id, v_today, 1, v_xp_earned;
+
+    -- 3. ATUALIZAR CONTROLE DIÁRIO PARA STREAK
+    INSERT INTO lesson_daily_check (user_id, data_conclusao, lessons_completed_today, total_time_today, total_xp_today)
+    VALUES (v_user_id, v_today, 1, p_total_time_seconds, v_xp_earned)
+    ON CONFLICT (user_id, data_conclusao)
+    DO UPDATE SET
+        lessons_completed_today = lesson_daily_check.lessons_completed_today + 1,
+        total_time_today = lesson_daily_check.total_time_today + p_total_time_seconds,
+        total_xp_today = lesson_daily_check.total_xp_today + v_xp_earned,
+        updated_at = NOW();
+
+    -- 4. CALCULAR SEQUÊNCIA ATUAL (STREAK)
+    -- Contar dias consecutivos até hoje
+    WITH consecutive_days AS (
+        SELECT data_conclusao
+        FROM lesson_daily_check 
+        WHERE user_id = v_user_id 
+        AND data_conclusao <= v_today
+        ORDER BY data_conclusao DESC
+    ),
+    gaps AS (
+        SELECT data_conclusao,
+               data_conclusao - ROW_NUMBER() OVER (ORDER BY data_conclusao DESC)::INTEGER as grp
+        FROM consecutive_days
+    )
+    SELECT COUNT(*) INTO v_current_streak
+    FROM gaps 
+    WHERE grp = (SELECT grp FROM gaps LIMIT 1);
+
+    v_current_streak := COALESCE(v_current_streak, 1);
+
+    -- 5. ATUALIZAR ESTATÍSTICAS CONSOLIDADAS
+    INSERT INTO user_statistics (
+        user_id, licoes_concluidas, tempo_total_seconds, sequencia_atual,
+        maior_sequencia, xp_pontos, nivel_atual, total_sessions,
+        average_accuracy, last_lesson_date
+    ) VALUES (
+        v_user_id, 1, p_total_time_seconds, v_current_streak,
+        v_current_streak, v_xp_earned, 1 + (v_xp_earned / 100),
+        1, p_accuracy_percentage, v_today
+    )
+    ON CONFLICT (user_id)
+    DO UPDATE SET
+        licoes_concluidas = user_statistics.licoes_concluidas + 1,
+        tempo_total_seconds = user_statistics.tempo_total_seconds + p_total_time_seconds,
+        sequencia_atual = v_current_streak,
+        maior_sequencia = GREATEST(user_statistics.maior_sequencia, v_current_streak),
+        xp_pontos = user_statistics.xp_pontos + v_xp_earned,
+        nivel_atual = 1 + ((user_statistics.xp_pontos + v_xp_earned) / 100),
+        total_sessions = user_statistics.total_sessions + 1,
+        average_accuracy = (
+            (user_statistics.average_accuracy * user_statistics.total_sessions + p_accuracy_percentage) / 
+            (user_statistics.total_sessions + 1)
+        ),
+        last_lesson_date = v_today,
+        updated_at = NOW();
+
+    -- 6. RETORNAR RESULTADO
+    SELECT json_build_object(
+        'success', true,
+        'xp_earned', v_xp_earned,
+        'current_streak', v_current_streak,
+        'is_new_day', v_is_new_day,
+        'total_xp', (SELECT xp_pontos FROM user_statistics WHERE user_id = v_user_id),
+        'current_level', (SELECT nivel_atual FROM user_statistics WHERE user_id = v_user_id),
+        'total_lessons', (SELECT licoes_concluidas FROM user_statistics WHERE user_id = v_user_id)
+    ) INTO result;
+
+    RETURN result;
+END;
+$$;
+
+-- =================================================================
+-- 5. FUNÇÕES AUXILIARES
+-- =================================================================
+
+-- Função para buscar estatísticas do usuário
+CREATE OR REPLACE FUNCTION get_user_statistics()
+RETURNS TABLE (
+    lessons_completed INTEGER,
+    total_study_time_formatted TEXT,
+    current_streak INTEGER,
+    total_xp INTEGER,
+    current_level INTEGER,
+    average_accuracy REAL,
+    total_sessions INTEGER
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+AS $$
+DECLARE
+    v_user_id UUID;
+    v_stats RECORD;
+    v_hours INTEGER;
+    v_minutes INTEGER;
+    v_time_formatted TEXT;
+BEGIN
+    v_user_id := auth.uid();
+    IF v_user_id IS NULL THEN
+        RAISE EXCEPTION 'Usuário não autenticado';
+    END IF;
+
+    SELECT * FROM user_statistics us WHERE us.user_id = v_user_id INTO v_stats;
+    
+    IF v_stats IS NULL THEN
+        RETURN QUERY SELECT 0, '0m', 0, 0, 1, 0.0::REAL, 0;
+    ELSE
+        v_hours := v_stats.tempo_total_seconds / 3600;
+        v_minutes := (v_stats.tempo_total_seconds % 3600) / 60;
+        
+        IF v_hours > 0 THEN
+            v_time_formatted := v_hours || 'h ' || v_minutes || 'min';
+        ELSE
+            v_time_formatted := v_minutes || 'min';
+        END IF;
+        
+        RETURN QUERY SELECT 
+            v_stats.licoes_concluidas,
+            v_time_formatted,
+            v_stats.sequencia_atual,
+            v_stats.xp_pontos,
+            v_stats.nivel_atual,
+            v_stats.average_accuracy,
+            v_stats.total_sessions;
+    END IF;
+END;
+$$;
+
+-- Função para progresso diário
+CREATE OR REPLACE FUNCTION get_daily_progress()
+RETURNS TABLE (
+    date DATE,
+    daily_goal_points INTEGER,
+    points_earned INTEGER,
+    lessons_completed INTEGER,
+    study_time_seconds INTEGER,
+    completion_percentage REAL,
+    is_goal_achieved BOOLEAN
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+AS $$
+DECLARE
+    v_user_id UUID;
+BEGIN
+    v_user_id := auth.uid();
+    IF v_user_id IS NULL THEN
+        RAISE EXCEPTION 'Usuário não autenticado';
+    END IF;
+
+    RETURN QUERY
+    SELECT dp.date, dp.daily_goal_points, dp.points_earned, dp.lessons_completed,
+           dp.study_time_seconds, dp.completion_percentage, dp.is_goal_achieved
+    FROM daily_progress dp
+    WHERE dp.user_id = v_user_id AND dp.date = CURRENT_DATE;
+    
+    IF NOT FOUND THEN
+        RETURN QUERY
+        SELECT CURRENT_DATE, 100, 0, 0, 0, 0.0::REAL, false;
+    END IF;
+END;
+$$;
+
+-- Função para gráfico semanal CORRIGIDA
+CREATE OR REPLACE FUNCTION get_weekly_progress_chart()
+RETURNS TABLE (
+    day_name TEXT,
+    day_date TEXT,
+    minutes_studied INTEGER,
+    is_completed BOOLEAN,
+    completion_percentage REAL
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+AS $$
+DECLARE
+    v_user_id UUID;
+    week_start DATE;
+    current_day DATE;
+    day_names TEXT[] := ARRAY['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
+    i INTEGER;
+    lessons_done INTEGER;
+BEGIN
+    v_user_id := auth.uid();
+    IF v_user_id IS NULL THEN
+        RAISE EXCEPTION 'Usuário não autenticado';
+    END IF;
+
+    week_start := CURRENT_DATE - INTERVAL '1 day' * EXTRACT(DOW FROM CURRENT_DATE)::INTEGER;
+    
+    FOR i IN 0..6 LOOP
+        current_day := week_start + (i || ' days')::INTERVAL;
+        
+        -- Buscar dados do dia específico
+        SELECT COALESCE(dp.lessons_completed, 0),
+               COALESCE(dp.study_time_seconds / 60, 0),
+               COALESCE(dp.completion_percentage, 0)
+        INTO lessons_done, minutes_studied, completion_percentage
+        FROM daily_progress dp
+        WHERE dp.user_id = v_user_id AND dp.date = current_day;
+        
+        -- Definir valores para retorno
+        day_name := day_names[i + 1];
+        day_date := TO_CHAR(current_day, 'DD/MM');
+        
+        -- CORRIGIDO: is_completed baseado em ter feito pelo menos 1 lição
+        is_completed := COALESCE(lessons_done, 0) > 0;
+        
+        -- Se não encontrou dados, usar valores padrão
+        IF lessons_done IS NULL THEN
+            minutes_studied := 0;
+            completion_percentage := 0;
+        END IF;
+        
+        RETURN NEXT;
+    END LOOP;
+END;
+$$;
+
+-- Função para estatísticas semanais
+CREATE OR REPLACE FUNCTION get_weekly_statistics()
+RETURNS TABLE (
+    total_lessons INTEGER,
+    total_time_formatted TEXT,
+    total_points INTEGER,
+    average_daily_completion REAL,
+    days_with_activity INTEGER
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+AS $$
+DECLARE
+    v_user_id UUID;
+    week_start DATE;
+    week_end DATE;
+    v_total_seconds INTEGER;
+    v_hours INTEGER;
+    v_minutes INTEGER;
+    v_time_formatted TEXT;
+BEGIN
+    v_user_id := auth.uid();
+    IF v_user_id IS NULL THEN
+        RAISE EXCEPTION 'Usuário não autenticado';
+    END IF;
+
+    week_start := CURRENT_DATE - INTERVAL '1 day' * EXTRACT(DOW FROM CURRENT_DATE)::INTEGER;
+    week_end := week_start + INTERVAL '6 days';
+    
+    SELECT COALESCE(SUM(dp.lessons_completed), 0),
+           COALESCE(SUM(dp.study_time_seconds), 0),
+           COALESCE(SUM(dp.points_earned), 0),
+           COALESCE(AVG(dp.completion_percentage), 0),
+           COUNT(CASE WHEN dp.lessons_completed > 0 THEN 1 END)
+    INTO total_lessons, v_total_seconds, total_points, average_daily_completion, days_with_activity
+    FROM daily_progress dp
+    WHERE dp.user_id = v_user_id AND dp.date BETWEEN week_start AND week_end;
+    
+    v_hours := v_total_seconds / 3600;
+    v_minutes := (v_total_seconds % 3600) / 60;
+    
+    IF v_hours > 0 THEN
+        v_time_formatted := v_hours || 'h ' || v_minutes || 'min';
+    ELSE
+        v_time_formatted := v_minutes || 'min';
+    END IF;
+    
+    RETURN QUERY SELECT 
+        COALESCE(total_lessons, 0),
+        COALESCE(v_time_formatted, '0min'),
+        COALESCE(total_points, 0),
+        COALESCE(average_daily_completion, 0.0),
+        COALESCE(days_with_activity, 0);
+END;
+$$;
+
+-- =================================================================
+-- 6. ROW LEVEL SECURITY (RLS) - MULTI-TENANT
+-- =================================================================
+
+-- Habilitar RLS
+ALTER TABLE user_statistics ENABLE ROW LEVEL SECURITY;
+ALTER TABLE lesson_attempts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE lesson_daily_check ENABLE ROW LEVEL SECURITY;
+ALTER TABLE daily_progress ENABLE ROW LEVEL SECURITY;
+ALTER TABLE user_progress ENABLE ROW LEVEL SECURITY;
+
+-- Políticas RLS
+DROP POLICY IF EXISTS "Users can manage own statistics" ON user_statistics;
+CREATE POLICY "Users can manage own statistics" ON user_statistics
+    FOR ALL USING (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS "Users can manage own attempts" ON lesson_attempts;
+CREATE POLICY "Users can manage own attempts" ON lesson_attempts
+    FOR ALL USING (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS "Users can manage own daily check" ON lesson_daily_check;
+CREATE POLICY "Users can manage own daily check" ON lesson_daily_check
+    FOR ALL USING (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS "Users can manage own daily progress" ON daily_progress;
+CREATE POLICY "Users can manage own daily progress" ON daily_progress
+    FOR ALL USING (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS "Users can manage own progress" ON user_progress;
+CREATE POLICY "Users can manage own progress" ON user_progress
+    FOR ALL USING (auth.uid() = user_id);
+
+-- =================================================================
+-- 7. PERMISSÕES
+-- =================================================================
+
+GRANT EXECUTE ON FUNCTION record_lesson_completion_with_daily_progress TO authenticated;
+GRANT EXECUTE ON FUNCTION get_user_statistics TO authenticated;
+GRANT EXECUTE ON FUNCTION get_daily_progress TO authenticated;
+GRANT EXECUTE ON FUNCTION get_weekly_progress_chart TO authenticated;
+GRANT EXECUTE ON FUNCTION get_weekly_statistics TO authenticated;
+
+-- =================================================================
+-- 8. TRIGGER PARA INICIALIZAR NOVOS USUÁRIOS
+-- =================================================================
+
+CREATE OR REPLACE FUNCTION init_new_user()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+AS $$
+BEGIN
+    INSERT INTO user_statistics (user_id) VALUES (NEW.id);
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS on_auth_user_created ON auth.users;
+CREATE TRIGGER on_auth_user_created
+    AFTER INSERT ON auth.users
+    FOR EACH ROW EXECUTE FUNCTION init_new_user();
+
+-- =================================================================
+-- FINALIZADO
+-- =================================================================
+
+DO $$
+BEGIN
+    RAISE NOTICE '✅ BANCO DE DADOS CONFIGURADO COM SUCESSO!';
+    RAISE NOTICE '📊 Tabelas: user_statistics, lesson_attempts, lesson_daily_check, daily_progress, user_progress';
+    RAISE NOTICE '🔧 Funções: record_lesson_completion_with_daily_progress + 4 funções auxiliares';
+    RAISE NOTICE '🔒 RLS configurado para multi-tenant (cada usuário vê apenas seus dados)';
+    RAISE NOTICE '🎯 Sistema de streak/sequência implementado';
+    RAISE NOTICE '🚀 PRONTO PARA USO!';
+END $$; 
